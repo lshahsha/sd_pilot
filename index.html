@@ -1,0 +1,178 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="UTF-8">
+  <title>Same or different?</title>
+
+  <!-- jsPsych core + plugins (as experiment_online/index.html) -->
+  <script src="https://unpkg.com/jspsych@8.2.2"></script>
+  <script src="https://unpkg.com/@jspsych/plugin-preload@2.1.0"></script>
+  <script src="https://unpkg.com/@jspsych/plugin-fullscreen@2.1.0"></script>
+  <script src="https://unpkg.com/@jspsych/plugin-html-keyboard-response@2.1.0"></script>
+  <script src="https://unpkg.com/@jspsych/plugin-image-keyboard-response@2.1.0"></script>
+  <script src="https://unpkg.com/@jspsych/plugin-call-function@2.1.0"></script>
+  <link href="https://unpkg.com/jspsych@8.2.2/css/jspsych.css" rel="stylesheet" />
+
+  <style>
+    body { background-color: black; color: white; font-family: Arial, sans-serif; }
+    .jspsych-content { color: white; max-width: 800px; }
+    .fix { font-size: 48px; }
+  </style>
+</head>
+<body></body>
+<script>
+// ------------------------------------------------------------------
+// Link: index.html?order=A or ?order=B picks the trial file (trials_orderA.js / trials_orderB.js, written by
+// notebooks/sd_human_test_run.ipynb: same trials, A durations flipped); without it the order is drawn at random.
+// Every participant gets a random ID. Data go to the Google Apps Script of the Unity task (POST ?filename=...,
+// plain-text body): one file per run as it ends, and the whole session at the end. If an upload fails, the
+// whole session is also downloaded as a CSV so it can be emailed.
+// ------------------------------------------------------------------
+const APPS_SCRIPT_URL =
+  "https://script.google.com/macros/s/AKfycbxw0XomBRdBvkhH7jF3exVuh5u9MRuBYoXms1ZsW82xqBJV-OeFMBhw2FWNChkZASB4RA/exec";
+const DATA_FOLDER = "sd_pilot";       // files land in <Apps Script folder>/sd_pilot/<ID>/
+
+// Timing (ms). Only A's duration varies (each trial's dur_ms: 1000 or 3000). B is always shown
+// for B_MS, inside a fixed response window of RESP_WINDOW_MS from B's onset (blank after B);
+// a response does not end the window, so every trial of a condition has the same length.
+const ISI_MS = 1000;
+const B_MS = 1000;
+const RESP_WINDOW_MS = 3000;
+const ITI_MS = 500;
+const IMG_HEIGHT = 384;            // 3DIEBench images are 256 px; shown at this height
+const KEY_SAME = "f", KEY_DIFF = "j";
+
+const params = new URLSearchParams(window.location.search);
+const ORDER = ["A", "B"].includes((params.get("order") || "").toUpperCase())
+  ? params.get("order").toUpperCase() : (Math.random() < 0.5 ? "A" : "B");
+const PID = "P" + Math.random().toString(36).slice(2, 8).toUpperCase();   // e.g. P4K9QZ2
+const STAMP = new Date().toISOString().replace(/[:.]/g, "-");
+let uploadFailed = false;
+
+// load the trial file of this order, then build and run the experiment
+const s = document.createElement("script");
+s.src = `trials_order${ORDER}.js`;
+s.onload = start;
+document.head.appendChild(s);
+
+function upload(csv, name) {
+  // text/plain POST (no CORS preflight); the response is opaque, so only a network error counts as a failure
+  const filename = `${DATA_FOLDER}/${PID}/${PID}_order${ORDER}_${name}_${STAMP}.csv`;
+  return fetch(APPS_SCRIPT_URL + "?filename=" + encodeURIComponent(filename), {
+    method: "POST", mode: "no-cors", headers: { "Content-Type": "text/plain;charset=utf-8" }, body: csv
+  }).catch(err => { console.error("upload failed", filename, err); uploadFailed = true; });
+}
+
+function start() {
+  const jsPsych = initJsPsych();
+  jsPsych.data.addProperties({ participant: PID, order: ORDER, user_agent: navigator.userAgent,
+                               screen_w: screen.width, screen_h: screen.height });
+  const responses = () => jsPsych.data.get().filter({ task: "response" }).ignore(["stimulus", "internal_node_id"]);
+
+  const timeline = [];
+  timeline.push({ type: jsPsychFullscreen, fullscreen_mode: true });
+
+  // preload every image used
+  timeline.push({
+    type: jsPsychPreload,
+    images: [...new Set(TRIALS.flatMap(t => [t.img_a, t.img_b]))],
+    message: "Loading images…",
+    show_progress_bar: true
+  });
+
+  // instructions
+  timeline.push({
+    type: jsPsychHtmlKeyboardResponse,
+    stimulus: `
+      <p>On each trial you will see an object, a short pause, then a second object.</p>
+      <p>Decide whether the second object is the <b>same object</b> as the first one
+         (possibly turned to a different angle), or a <b>different object</b>.</p>
+      <p>Press <b>F</b> for <b>same</b> and <b>J</b> for <b>different</b>.</p>
+      <p>You can answer as soon as the second object appears, also after it has disappeared
+         (you have a few seconds). Answer as quickly and accurately as you can.</p>
+      <p>The task has 6 parts with a short break after each (about 40 minutes in all).
+         Please stay in this window until the end.</p>
+      <p>We start with a few practice trials.</p>
+      <p><i>Press any key to begin.</i></p>`
+  });
+
+  // one trial: A (dur_ms) -> cross -> B (B_MS) + blank, response window RESP_WINDOW_MS from B onset -> blank
+  // (no feedback)
+  function addTrial(t) {
+    timeline.push({
+      type: jsPsychImageKeyboardResponse,
+      stimulus: t.img_a, stimulus_height: IMG_HEIGHT, choices: "NO_KEYS",
+      trial_duration: t.dur_ms, data: { task: "a", trial_id: t.trial_id }
+    });
+    timeline.push({
+      type: jsPsychHtmlKeyboardResponse,
+      stimulus: '<div class="fix">+</div>', choices: "NO_KEYS",
+      trial_duration: ISI_MS, data: { task: "isi", trial_id: t.trial_id }
+    });
+    timeline.push({
+      type: jsPsychImageKeyboardResponse,
+      stimulus: t.img_b, stimulus_height: IMG_HEIGHT,
+      choices: [KEY_SAME, KEY_DIFF],
+      stimulus_duration: B_MS,             // B disappears after B_MS (blank for the rest of the window)
+      trial_duration: RESP_WINDOW_MS,      // fixed response window from B's onset
+      response_ends_trial: false,          // the window always runs to the end
+      data: { task: "response", ...t, a_dur_ms: t.dur_ms, b_dur_ms: B_MS, resp_window_ms: RESP_WINDOW_MS,
+              correct_response: t.same ? KEY_SAME : KEY_DIFF },
+      on_finish: d => {
+        d.timeout = d.response === null;
+        d.correct = !d.timeout && jsPsych.pluginAPI.compareKeys(d.response, d.correct_response);
+      }
+    });
+    timeline.push({
+      type: jsPsychHtmlKeyboardResponse, stimulus: "", choices: "NO_KEYS",
+      trial_duration: ITI_MS, data: { task: "iti" }
+    });
+  }
+
+  // practice, then each run with its own intro; each run's data are uploaded when it ends
+  TRIALS.filter(t => t.phase === "practice").forEach(addTrial);
+
+  const runs = [...new Set(TRIALS.filter(t => t.phase === "main").map(t => t.run))];
+  runs.forEach((r, k) => {
+    const rt = TRIALS.filter(t => t.phase === "main" && t.run === r);
+    const secs = rt[0].dur_ms / 1000;
+    timeline.push({
+      type: jsPsychHtmlKeyboardResponse,
+      stimulus: `
+        <p>${k === 0 ? "Practice is over." : "Take a short break."}</p>
+        <p>Part ${k + 1} of ${runs.length}: the <b>first</b> object is shown for <b>${secs} second${secs === 1 ? "" : "s"}</b>.</p>
+        <p>F = same, J = different.</p>
+        <p><i>Press any key when you are ready.</i></p>`,
+      data: { task: "run_intro", run: r }
+    });
+    rt.forEach(addTrial);
+    timeline.push({
+      type: jsPsychCallFunction, async: true, data: { task: "upload" },
+      func: done => { upload(responses().filter({ run: r }).csv(), `run-${r}`).then(() => done()); }
+    });
+  });
+
+  // end: upload the whole session; on any failed upload, also download it
+  timeline.push({
+    type: jsPsychHtmlKeyboardResponse, choices: "NO_KEYS", trial_duration: 100,
+    stimulus: "<p>Saving your data…</p>"
+  });
+  timeline.push({
+    type: jsPsychCallFunction, async: true, data: { task: "upload" },
+    func: done => { upload(responses().csv(), "all").then(() => done()); }
+  });
+  timeline.push({ type: jsPsychFullscreen, fullscreen_mode: false });
+  timeline.push({
+    type: jsPsychHtmlKeyboardResponse, choices: "NO_KEYS",
+    stimulus: () => uploadFailed
+      ? `<p>Done, thank you!</p><p>Your data could not be uploaded, so a CSV file
+         (sd_pilot_${PID}.csv) has been downloaded. Please email it to the experimenter.</p>`
+      : `<p>Done, thank you! Your data have been saved.</p><p>Your participant ID is <b>${PID}</b>.
+         You can close this window.</p>`,
+    on_start: () => { if (uploadFailed) responses().localSave("csv", `sd_pilot_${PID}.csv`); }
+  });
+
+  jsPsych.run(timeline);
+}
+</script>
+</html>
