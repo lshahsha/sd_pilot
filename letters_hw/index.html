@@ -1,0 +1,174 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="UTF-8">
+  <title>Normal or mirror?</title>
+
+  <!-- jsPsych core + plugins (as experiment/sd_online) -->
+  <script src="https://unpkg.com/jspsych@8.2.2"></script>
+  <script src="https://unpkg.com/@jspsych/plugin-preload@2.1.0"></script>
+  <script src="https://unpkg.com/@jspsych/plugin-fullscreen@2.1.0"></script>
+  <script src="https://unpkg.com/@jspsych/plugin-html-keyboard-response@2.1.0"></script>
+  <script src="https://unpkg.com/@jspsych/plugin-call-function@2.1.0"></script>
+  <script src="trials.js"></script>
+  <link href="https://unpkg.com/jspsych@8.2.2/css/jspsych.css" rel="stylesheet" />
+
+  <style>
+    body { background-color: black; color: white; font-family: Arial, sans-serif; }
+    .jspsych-content { color: white; max-width: 800px; }
+    /* the stimulus area: feedback line above, image in the centre (fixed boxes, so nothing moves between screens) */
+    .stage { position: relative; width: 320px; height: 340px; margin: auto; }
+    .fb { position: absolute; top: 0; width: 100%; text-align: center; font-size: 28px; height: 40px; }
+    .stim { position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); }
+    .fix { position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); font-size: 40px; color: white; }
+    .ex { display: inline-block; margin: 0 24px; text-align: center; }
+  </style>
+</head>
+<body></body>
+<script>
+// ------------------------------------------------------------------
+// Letter mental rotation with the models' own stimuli: handwritten EMNIST characters (F G J P R 2 4 5 7), the
+// held-out images of the model task (scripts/make_letters_hw_human_task.py writes trials.js and stimuli/).
+// NOTE: L is left out (2026-12-03), although the models were tested on it: EMNIST merges L with lowercase l, so
+// many L samples are a single straight stroke that looks the same mirrored (unanswerable).
+// Drop L from the model results too when comparing.
+// One character per trial, normal or mirror-reversed, upright or turned in the picture plane (0, +-15, ..., +-135;
+// + = clockwise). F = normal, J = mirror. Character until response or 5 s -> fixation cross 2 s.
+// 9 practice trials with feedback, then 396 trials in 6 blocks of 66 with a self-paced break between blocks
+// (order shuffled within each block per participant). About 22-25 min without the breaks.
+// Every participant gets a random ID. Data go to the Google Apps Script of the Unity task (as sd_online): one file
+// per block as it ends, and the whole session at the end; if an upload fails, a CSV is also downloaded.
+// ------------------------------------------------------------------
+const APPS_SCRIPT_URL =
+  "https://script.google.com/macros/s/AKfycbxw0XomBRdBvkhH7jF3exVuh5u9MRuBYoXms1ZsW82xqBJV-OeFMBhw2FWNChkZASB4RA/exec";
+const DATA_FOLDER = "letters_hw_pilot";   // files land in <Apps Script folder>/letters_hw_pilot/<ID>/
+
+const MAX_RT_MS = 5000;
+const ITI_MS = 2000;
+const FEEDBACK_MS = 1000;          // practice only: "correct" / "incorrect" / "too slow" above the character
+const IMG_HEIGHT = 256;            // images are 128 px, shown at twice that
+const KEY_NORMAL = "f", KEY_MIRROR = "j";
+
+const PID = "P" + Math.random().toString(36).slice(2, 8).toUpperCase();   // e.g. P4K9QZ2
+const STAMP = new Date().toISOString().replace(/[:.]/g, "-");
+let uploadFailed = false;
+
+function upload(csv, name) {
+  // text/plain POST (no CORS preflight); the response is opaque, so only a network error counts as a failure
+  const filename = `${DATA_FOLDER}/${PID}/${PID}_${name}_${STAMP}.csv`;
+  return fetch(APPS_SCRIPT_URL + "?filename=" + encodeURIComponent(filename), {
+    method: "POST", mode: "no-cors", headers: { "Content-Type": "text/plain;charset=utf-8" }, body: csv
+  }).catch(err => { console.error("upload failed", filename, err); uploadFailed = true; });
+}
+
+const jsPsych = initJsPsych();
+jsPsych.data.addProperties({ participant: PID, user_agent: navigator.userAgent,
+                             screen_w: screen.width, screen_h: screen.height });
+const responses = () => jsPsych.data.get().filter({ task: "response" }).ignore(["stimulus", "internal_node_id"]);
+
+const imgHTML = t => `<img class="stim" src="${t.img}" style="height:${IMG_HEIGHT}px">`;
+const stage = (inner, fb = "") => `<div class="stage"><div class="fb">${fb}</div>${inner}</div>`;
+
+const timeline = [];
+timeline.push({ type: jsPsychFullscreen, fullscreen_mode: true });
+timeline.push({
+  type: jsPsychPreload,
+  images: [...new Set([...TRIALS.map(t => t.img), EXAMPLES.normal, EXAMPLES.mirror])],
+  message: "Loading images…", show_progress_bar: true
+});
+
+timeline.push({
+  type: jsPsychHtmlKeyboardResponse,
+  stimulus: `
+    <p>On each trial you will see a handwritten letter or digit (F, G, J, P, R, 2, 4, 5 or 7),
+       often turned to a different angle.</p>
+    <p>Decide whether it is <b>normal</b> or <b>mirror-reversed</b>, as it would look if it were turned
+       back upright. For example:</p>
+    <div>
+      <div class="ex"><img src="${EXAMPLES.normal}" style="height:128px"><br>normal</div>
+      <div class="ex"><img src="${EXAMPLES.mirror}" style="height:128px"><br>mirror</div>
+    </div>
+    <p>Press <b>F</b> for <b>normal</b> and <b>J</b> for <b>mirror</b>.</p>
+    <p>Respond as quickly as you can while staying accurate. You have 5 seconds per character.</p>
+    <p>We start with a few practice trials.</p>
+    <p><i>Press any key to begin.</i></p>`
+});
+
+function addTrial(t) {
+  // character until response or MAX_RT_MS
+  timeline.push({
+    type: jsPsychHtmlKeyboardResponse,
+    stimulus: stage(imgHTML(t)),
+    choices: [KEY_NORMAL, KEY_MIRROR],
+    trial_duration: MAX_RT_MS,
+    data: { task: "response", ...t, correct_response: t.mirror ? KEY_MIRROR : KEY_NORMAL },
+    on_finish: d => {
+      d.timeout = d.response === null;
+      d.correct = !d.timeout && jsPsych.pluginAPI.compareKeys(d.response, d.correct_response);
+    }
+  });
+  // practice only: feedback above the character, 1 s
+  if (t.phase === "practice") timeline.push({
+    type: jsPsychHtmlKeyboardResponse,
+    choices: "NO_KEYS", trial_duration: FEEDBACK_MS, data: { task: "feedback" },
+    stimulus: () => {
+      const last = jsPsych.data.get().filter({ task: "response" }).last(1).values()[0];
+      const fb = last.timeout ? '<span style="color:red">too slow</span>'
+               : last.correct ? '<span style="color:#2ecc40">correct</span>'
+               : '<span style="color:red">incorrect</span>';
+      return stage(imgHTML(t), fb);
+    }
+  });
+  // fixation cross, 2 s
+  timeline.push({
+    type: jsPsychHtmlKeyboardResponse,
+    choices: "NO_KEYS", trial_duration: ITI_MS, data: { task: "iti" },
+    stimulus: stage('<div class="fix">+</div>')
+  });
+}
+
+// practice (fixed order), then the blocks, each shuffled for this participant and uploaded when it ends
+TRIALS.filter(t => t.phase === "practice").forEach(addTrial);
+const blocks = [...new Set(TRIALS.filter(t => t.phase === "main").map(t => t.block))].sort();
+let n = 0;
+blocks.forEach((b, k) => {
+  timeline.push({
+    type: jsPsychHtmlKeyboardResponse,
+    stimulus: `
+      <p>${k === 0 ? "Practice is over. From now on there is no feedback." : `Break: take as long as you like.`}</p>
+      <p>Part ${k + 1} of ${blocks.length} (about 4 minutes).</p>
+      <p>F = normal, J = mirror. Respond as quickly as you can while staying accurate.</p>
+      <p><i>Press any key when you are ready.</i></p>`,
+    data: { task: "block_intro", block: b }
+  });
+  jsPsych.randomization.shuffle(TRIALS.filter(t => t.phase === "main" && t.block === b))
+    .forEach(t => addTrial({ ...t, trial_num: ++n }));
+  timeline.push({
+    type: jsPsychCallFunction, async: true, data: { task: "upload" },
+    func: done => { upload(responses().filter({ block: b }).csv(), `block-${b}`).then(() => done()); }
+  });
+});
+
+// end: upload the whole session; on any failed upload, also download it
+timeline.push({
+  type: jsPsychHtmlKeyboardResponse, choices: "NO_KEYS", trial_duration: 100,
+  stimulus: "<p>Saving your data…</p>"
+});
+timeline.push({
+  type: jsPsychCallFunction, async: true, data: { task: "upload" },
+  func: done => { upload(responses().csv(), "all").then(() => done()); }
+});
+timeline.push({ type: jsPsychFullscreen, fullscreen_mode: false });
+timeline.push({
+  type: jsPsychHtmlKeyboardResponse, choices: "NO_KEYS",
+  stimulus: () => uploadFailed
+    ? `<p>Done, thank you!</p><p>Your data could not be uploaded, so a CSV file
+       (letters_hw_${PID}.csv) has been downloaded. Please email it to the experimenter.</p>`
+    : `<p>Done, thank you! Your data have been saved.</p><p>Your participant ID is <b>${PID}</b>.
+       You can close this window.</p>`,
+  on_start: () => { if (uploadFailed) responses().localSave("csv", `letters_hw_${PID}.csv`); }
+});
+
+jsPsych.run(timeline);
+</script>
+</html>
