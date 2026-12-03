@@ -1,0 +1,257 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="UTF-8">
+  <title>Normal or mirror?</title>
+
+  <!-- jsPsych core + plugins (as experiment/sd_online) -->
+  <script src="https://unpkg.com/jspsych@8.2.2"></script>
+  <script src="https://unpkg.com/@jspsych/plugin-fullscreen@2.1.0"></script>
+  <script src="https://unpkg.com/@jspsych/plugin-html-keyboard-response@2.1.0"></script>
+  <script src="https://unpkg.com/@jspsych/plugin-html-button-response@2.1.0"></script>
+  <script src="https://unpkg.com/@jspsych/plugin-call-function@2.1.0"></script>
+  <link href="https://unpkg.com/jspsych@8.2.2/css/jspsych.css" rel="stylesheet" />
+
+  <style>
+    body { background-color: black; color: white; font-family: Arial, sans-serif; }
+    .jspsych-content { color: white; max-width: 800px; }
+    /* the stimulus area: feedback line above, letter in the centre (fixed boxes, so nothing moves between screens);
+       sizes in cm are set from the card calibration (stage()) */
+    .stage { position: relative; margin: auto; }
+    .fb { position: absolute; top: 0; width: 100%; text-align: center; font-size: 28px; height: 40px; }
+    .letter { position: absolute; top: 50%; left: 50%; font-family: Helvetica, Arial, sans-serif;
+              line-height: 1; color: white; }
+    .bar { position: absolute; top: 50%; left: 50%; background: white; transform: translate(-50%, -50%); }
+    .card { margin: 20px auto; border: 2px solid white; border-radius: 10px; background: #333; }
+  </style>
+</head>
+<body></body>
+<script>
+// ------------------------------------------------------------------
+// Letter mental rotation, following Cooper & Shepard's design as described in the user's reference method:
+// Helvetica F G J R, white on black, normal or mirror-reflected, upright (0 deg, 36 trials) or rotated by
+// +-15, +-45, +-75, +-105, +-135 deg (18 trials each; + = clockwise) = 216 trials, equal normal / mirror at each
+// angle. Letter until response or 5 s, then 1 s feedback, then a white fixation cross for 2 s.
+// Differences from that description (the user's choices):
+//   - keys F = normal, J = mirror (as the object task), not the arrow keys; 8 practice trials (each letter normal
+//     and mirrored once), always with feedback
+//   - feedback in the main trials is chosen by the experimenter with the link: index.html?feedback=1 shows
+//     "correct" / "incorrect" after every trial; without it (default) only "too slow" is shown, on timeouts
+//   - 3 blocks of 72 (each: 6 trials per rotated angle, 12 upright, half normal / half mirror), with accuracy and
+//     median RT of the block shown at the end of each block
+// Size: a card calibration at the start (credit card, 8.56 cm wide) gives px per cm; the letter's cap height is
+// LETTER_CM (~2 x 2 cm, i.e. ~4 cm^2) and the fixation cross is CROSS_CM wide (~0.9 cm^2).
+// Every participant gets a random ID. Data go to the Google Apps Script of the Unity task (as sd_online): one file
+// per block as it ends, and the whole session at the end; if an upload fails, a CSV is also downloaded.
+// ------------------------------------------------------------------
+const APPS_SCRIPT_URL =
+  "https://script.google.com/macros/s/AKfycbxw0XomBRdBvkhH7jF3exVuh5u9MRuBYoXms1ZsW82xqBJV-OeFMBhw2FWNChkZASB4RA/exec";
+const DATA_FOLDER = "letters_pilot";   // files land in <Apps Script folder>/letters_pilot/<ID>/
+
+const LETTERS = ["F", "G", "J", "R"];
+const ANGLES = [-135, -105, -75, -45, -15, 15, 45, 75, 105, 135];
+const N_PER_ANGLE = 18;
+const N_BASELINE = 36;
+const N_BLOCKS = 3;
+const MAX_RT_MS = 5000;
+const ITI_MS = 2000;
+const FEEDBACK_MS = 1000;
+const KEY_NORMAL = "f", KEY_MIRROR = "j";
+const LETTER_CM = 2.0;             // cap height of the letter
+const CROSS_CM = 0.95;             // width and height of the fixation cross (0.9 cm^2)
+const CAP_EM = 0.72;               // Helvetica cap height as a fraction of the font size
+const CARD_CM = 8.56, CARD_H_CM = 5.398;   // ID-1 card (credit card)
+
+const params = new URLSearchParams(window.location.search);
+const FEEDBACK_ALL = params.get("feedback") === "1";
+const PID = "P" + Math.random().toString(36).slice(2, 8).toUpperCase();   // e.g. P4K9QZ2
+const STAMP = new Date().toISOString().replace(/[:.]/g, "-");
+let uploadFailed = false;
+let PX_CM = 38;                    // replaced by the card calibration
+
+function upload(csv, name) {
+  // text/plain POST (no CORS preflight); the response is opaque, so only a network error counts as a failure
+  const filename = `${DATA_FOLDER}/${PID}/${PID}_${name}_${STAMP}.csv`;
+  return fetch(APPS_SCRIPT_URL + "?filename=" + encodeURIComponent(filename), {
+    method: "POST", mode: "no-cors", headers: { "Content-Type": "text/plain;charset=utf-8" }, body: csv
+  }).catch(err => { console.error("upload failed", filename, err); uploadFailed = true; });
+}
+
+const jsPsych = initJsPsych();
+jsPsych.data.addProperties({ participant: PID, feedback_all: FEEDBACK_ALL, user_agent: navigator.userAgent,
+                             screen_w: screen.width, screen_h: screen.height });
+const responses = () => jsPsych.data.get().filter({ task: "response" }).ignore(["stimulus", "internal_node_id"]);
+
+// ---- trial list
+const combos = LETTERS.flatMap(l => [{ letter: l, mirror: 0 }, { letter: l, mirror: 1 }]);
+function angleTrials(n, angle) {
+  // n trials: as many full letter x version sets as fit, the rest drawn half normal / half mirror
+  const out = [];
+  for (let k = 0; k < Math.floor(n / combos.length); k++) out.push(...combos);
+  const rest = n % combos.length;
+  out.push(...jsPsych.randomization.shuffle(combos.filter(c => !c.mirror)).slice(0, Math.ceil(rest / 2)));
+  out.push(...jsPsych.randomization.shuffle(combos.filter(c => c.mirror)).slice(0, Math.floor(rest / 2)));
+  return out.map(c => ({ ...c, angle }));
+}
+// each angle's normal and mirror trials are dealt evenly to the blocks (18 -> 3 normal + 3 mirror per block;
+// upright 36 -> 6 + 6), then each block is shuffled
+const blocks = Array.from({ length: N_BLOCKS }, () => []);
+for (const a of [0, ...ANGLES]) {
+  const ts = angleTrials(a === 0 ? N_BASELINE : N_PER_ANGLE, a);
+  for (const m of [0, 1])
+    jsPsych.randomization.shuffle(ts.filter(t => t.mirror === m)).forEach((t, i) => blocks[i % N_BLOCKS].push(t));
+}
+let num = 0;
+const MAIN = blocks.map((b, k) => jsPsych.randomization.shuffle(b).map(t =>
+  ({ ...t, phase: "main", block: k + 1, trial_num: ++num, abs_angle: Math.abs(t.angle) })));
+
+// practice: every letter once normal and once mirrored (8 trials), each at a random angle of the set or upright
+const PRACTICE = jsPsych.randomization.shuffle(combos)
+  .map(c => ({ ...c, angle: jsPsych.randomization.sampleWithoutReplacement([0, ...ANGLES], 1)[0] }))
+  .map((t, i) => ({ ...t, phase: "practice", block: 0, trial_num: i + 1, abs_angle: Math.abs(t.angle) }));
+
+// ---- drawing, in cm (PX_CM from the calibration)
+const cm = x => `${(x * PX_CM).toFixed(1)}px`;
+// the letter: centred, mirrored (scaleX(-1)) first, then rotated (CSS applies the rightmost transform first)
+const letterHTML = t =>
+  `<div class="letter" style="font-size:${cm(LETTER_CM / CAP_EM)};
+     transform: translate(-50%, -50%) rotate(${t.angle}deg)${t.mirror ? " scaleX(-1)" : ""}">${t.letter}</div>`;
+const crossHTML = () => `<div class="bar" style="width:${cm(CROSS_CM)};height:${cm(CROSS_CM / 8)}"></div>
+                         <div class="bar" style="width:${cm(CROSS_CM / 8)};height:${cm(CROSS_CM)}"></div>`;
+const stage = (inner, fb = "") =>
+  `<div class="stage" style="width:${cm(6)};height:${cm(6)}"><div class="fb">${fb}</div>${inner}</div>`;
+
+const timeline = [];
+timeline.push({ type: jsPsychFullscreen, fullscreen_mode: true });
+
+// ---- card calibration: resize a box until it matches a credit card held against the screen
+timeline.push({
+  type: jsPsychHtmlButtonResponse,
+  stimulus: `
+    <p>Hold a credit card (or any card of that size, e.g. an ID or library card) flat against the screen
+       and move the slider until the grey box is exactly the size of the card.</p>
+    <div id="card" class="card"></div>
+    <input id="slider" type="range" min="150" max="700" value="325" style="width:400px">`,
+  choices: ["Done"],
+  on_load: () => {
+    const card = document.getElementById("card"), slider = document.getElementById("slider");
+    const draw = () => { card.style.width = slider.value + "px";
+                         card.style.height = (slider.value * CARD_H_CM / CARD_CM) + "px"; };
+    slider.addEventListener("input", draw); draw();
+  },
+  on_finish: d => {
+    PX_CM = Number(document.getElementById("slider").value) / CARD_CM;
+    d.task = "calibration"; d.px_per_cm = PX_CM;
+    jsPsych.data.addProperties({ px_per_cm: PX_CM });
+  }
+});
+
+timeline.push({
+  type: jsPsychHtmlKeyboardResponse,
+  stimulus: `
+    <p>On each trial you will see a letter, sometimes turned to a different angle.</p>
+    <p>Decide whether the letter is <b>normal</b> (like <span style="font-family:Helvetica,Arial">R</span>)
+       or <b>mirror-reversed</b> (like <span style="font-family:Helvetica,Arial;display:inline-block;transform:scaleX(-1)">R</span>),
+       as it would look if it were turned back upright.</p>
+    <p>Press <b>F</b> for <b>normal</b> and <b>J</b> for <b>mirror</b>.</p>
+    <p>Respond as quickly as you can while staying accurate. You have 5 seconds per letter.</p>
+    <p>We start with a few practice trials.</p>
+    <p><i>Press any key to begin.</i></p>`
+});
+
+function addTrial(t) {
+  // letter until response or MAX_RT_MS
+  timeline.push({
+    type: jsPsychHtmlKeyboardResponse,
+    stimulus: () => stage(letterHTML(t)),
+    choices: [KEY_NORMAL, KEY_MIRROR],
+    trial_duration: MAX_RT_MS,
+    data: { task: "response", ...t, version: t.mirror ? "mirror" : "normal",
+            correct_response: t.mirror ? KEY_MIRROR : KEY_NORMAL },
+    on_finish: d => {
+      d.timeout = d.response === null;
+      d.correct = !d.timeout && jsPsych.pluginAPI.compareKeys(d.response, d.correct_response);
+    }
+  });
+  // feedback above the letter, 1 s: practice and ?feedback=1 -> every trial; otherwise "too slow" only
+  const last = () => jsPsych.data.get().filter({ task: "response" }).last(1).values()[0];
+  const fbAll = t.phase === "practice" || FEEDBACK_ALL;
+  timeline.push({
+    timeline: [{
+      type: jsPsychHtmlKeyboardResponse,
+      choices: "NO_KEYS", trial_duration: FEEDBACK_MS, data: { task: "feedback" },
+      stimulus: () => {
+        const r = last();
+        const fb = r.timeout ? '<span style="color:red">too slow</span>'
+                 : r.correct ? '<span style="color:#2ecc40">correct</span>'
+                 : '<span style="color:red">incorrect</span>';
+        return stage(letterHTML(t), fb);
+      }
+    }],
+    conditional_function: () => fbAll || last().timeout
+  });
+  // fixation cross, 2 s
+  timeline.push({
+    type: jsPsychHtmlKeyboardResponse,
+    choices: "NO_KEYS", trial_duration: ITI_MS, data: { task: "iti" },
+    stimulus: () => stage(crossHTML())
+  });
+}
+
+PRACTICE.forEach(addTrial);
+MAIN.forEach((bt, k) => {
+  timeline.push({
+    type: jsPsychHtmlKeyboardResponse,
+    stimulus: () => {
+      let head = "<p>Practice is over.</p>";
+      if (k > 0) {
+        // accuracy and median RT (correct answers) of the block just finished
+        const r = responses().filter({ block: k }).values();
+        const rts = r.filter(x => x.correct).map(x => x.rt).sort((a, b) => a - b);
+        const med = rts.length ? (rts.length % 2 ? rts[(rts.length - 1) / 2]
+                                 : (rts[rts.length / 2 - 1] + rts[rts.length / 2]) / 2) : NaN;
+        head = `<p>Part ${k} of ${N_BLOCKS} done.</p>
+                <p>Accuracy: <b>${Math.round(100 * r.filter(x => x.correct).length / r.length)}%</b>
+                   &nbsp;&nbsp; Median response time: <b>${(med / 1000).toFixed(2)} s</b></p>
+                <p>Take a short break.</p>`;
+      }
+      return `${head}<p>Part ${k + 1} of ${N_BLOCKS} (about 4 minutes).</p>
+              <p>F = normal, J = mirror. Respond as quickly as you can while staying accurate.</p>
+              <p><i>Press any key when you are ready.</i></p>`;
+    },
+    data: { task: "block_intro", block: k + 1 }
+  });
+  bt.forEach(addTrial);
+  timeline.push({
+    type: jsPsychCallFunction, async: true, data: { task: "upload" },
+    func: done => { upload(responses().filter({ block: k + 1 }).csv(), `block-${k + 1}`).then(() => done()); }
+  });
+});
+
+// end: last block's scores, upload the whole session; on any failed upload, also download it
+timeline.push({
+  type: jsPsychCallFunction, async: true, data: { task: "upload" },
+  func: done => { upload(responses().csv(), "all").then(() => done()); }
+});
+timeline.push({ type: jsPsychFullscreen, fullscreen_mode: false });
+timeline.push({
+  type: jsPsychHtmlKeyboardResponse, choices: "NO_KEYS",
+  stimulus: () => {
+    const r = responses().filter({ block: N_BLOCKS }).values();
+    const rts = r.filter(x => x.correct).map(x => x.rt).sort((a, b) => a - b);
+    const med = rts.length ? (rts.length % 2 ? rts[(rts.length - 1) / 2]
+                             : (rts[rts.length / 2 - 1] + rts[rts.length / 2]) / 2) : NaN;
+    const score = `<p>Last part: accuracy <b>${Math.round(100 * r.filter(x => x.correct).length / r.length)}%</b>,
+                   median response time <b>${(med / 1000).toFixed(2)} s</b>.</p>`;
+    return uploadFailed
+      ? `<p>Done, thank you!</p>${score}<p>Your data could not be uploaded, so a CSV file
+         (letters_${PID}.csv) has been downloaded. Please email it to the experimenter.</p>`
+      : `<p>Done, thank you! Your data have been saved.</p>${score}<p>Your participant ID is <b>${PID}</b>.
+         You can close this window.</p>`;
+  },
+  on_start: () => { if (uploadFailed) responses().localSave("csv", `letters_${PID}.csv`); }
+});
+
+jsPsych.run(timeline);
+</script>
+</html>
