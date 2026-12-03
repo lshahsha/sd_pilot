@@ -135,12 +135,13 @@ timeline.push({
   choices: ["Done"],
   on_load: () => {
     const card = document.getElementById("card"), slider = document.getElementById("slider");
+    // PX_CM is kept up to date here: by on_finish the slider has already been removed from the page
     const draw = () => { card.style.width = slider.value + "px";
-                         card.style.height = (slider.value * CARD_H_CM / CARD_CM) + "px"; };
+                         card.style.height = (slider.value * CARD_H_CM / CARD_CM) + "px";
+                         PX_CM = Number(slider.value) / CARD_CM; };
     slider.addEventListener("input", draw); draw();
   },
   on_finish: d => {
-    PX_CM = Number(document.getElementById("slider").value) / CARD_CM;
     d.task = "calibration"; d.px_per_cm = PX_CM;
     jsPsych.data.addProperties({ px_per_cm: PX_CM });
   }
